@@ -12,13 +12,13 @@ interface BlockedCellDialogProps {
 }
 
 export default function BlockedCellDialog({ open, onOpenChange, coords }: BlockedCellDialogProps) {
-    const { updateCell } = useWorldBuilderStore();
+  const updateCell = useWorldBuilderStore((state) => state.updateCell);
 
-    const handleUnblock = () => {
-        updateCell(coords, { type: 'empty' });
-        onOpenChange(false);
-    }
-  
+  const handleUnblock = () => {
+    updateCell(coords, { type: 'empty' });
+    onOpenChange(false);
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -29,10 +29,10 @@ export default function BlockedCellDialog({ open, onOpenChange, coords }: Blocke
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
-            <Button onClick={handleUnblock}>
-                <Unlock className="mr-2 h-4 w-4"/>
-                Desbloquear Área
-            </Button>
+          <Button onClick={handleUnblock}>
+            <Unlock className="mr-2 h-4 w-4" />
+            Desbloquear Área
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

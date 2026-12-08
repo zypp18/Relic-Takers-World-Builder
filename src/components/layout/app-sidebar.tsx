@@ -5,15 +5,16 @@ import { PlusCircle, Map } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import NewScenarioDialog from '@/components/dialogs/new-scenario-dialog';
-import { useWorldBuilderStore, useHydratedStore } from '@/hooks/use-world-builder-store';
+import { useWorldBuilderStore } from '@/hooks/use-world-builder-store';
 import { cn } from '@/lib/utils';
 import type { Scenario } from '@/lib/types';
 
 export default function AppSidebar() {
   const [isNewScenarioOpen, setNewScenarioOpen] = useState(false);
-  
-  const { activeScenarioId, setActiveScenario } = useWorldBuilderStore();
-  const scenarios = useHydratedStore(useWorldBuilderStore, (state) => state.scenarios) ?? [];
+
+  const activeScenarioId = useWorldBuilderStore((state) => state.activeScenarioId);
+  const setActiveScenario = useWorldBuilderStore((state) => state.setActiveScenario);
+  const scenarios = useWorldBuilderStore((state) => state.scenarios);
 
   return (
     <>
@@ -36,7 +37,7 @@ export default function AppSidebar() {
                 )}
                 onClick={() => setActiveScenario(scenario.id)}
               >
-                <Map className="mr-2 h-4 w-4" />
+                <Map className="mr-2 h-4 w-4 shrink-0" />
                 <span className="truncate">{scenario.name}</span>
               </Button>
             ))}

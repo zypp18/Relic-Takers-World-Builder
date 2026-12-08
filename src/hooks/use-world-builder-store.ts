@@ -2,211 +2,433 @@
 import { create } from 'zustand';
 import type { Scenario, GridCell, Event, EventType, EventRank } from '@/lib/types';
 import { expandScenarioDescription } from '@/ai/flows/expand-scenario-description';
-import { suggestEventName } from '@/ai/flows/suggest-event-name';
 import { generateEventDetails } from '@/ai/flows/generate-event-details';
+import { generateBatchEvents } from '@/ai/flows/generate-batch-events';
 import React from 'react';
+
+export interface CellCoords {
+  x: number;
+  y: number;
+}
+
+interface CellUpdate {
+  coords: CellCoords;
+  cellData: Partial<GridCell>;
+}
+
+interface BatchGenerationResult {
+  succeeded: number;
+  failed: number;
+}
 
 interface WorldBuilderState {
   scenarios: Scenario[];
   activeScenarioId: string | null;
-  selectedCell: { x: number; y: number } | null;
+  selectedCell: CellCoords | null;
+  selectedCells: CellCoords[];
+  selectedCellKeys: Record<string, true>;
+  activeAIRequests: number;
   isLoadingAI: boolean;
   isHydrated: boolean;
   addScenario: (name: string, description: string) => void;
   setActiveScenario: (id: string) => void;
   updateScenarioDescription: (id: string, description: string) => void;
-  expandDescriptionWithAI: (scenarioId: string, briefDescription: string) => Promise<string | undefined>;
-  selectCell: (coords: { x: number; y: number } | null) => void;
-  updateCell: (coords: { x: number; y: number }, cellData: Partial<GridCell>) => void;
-  deleteEvent: (coords: { x: number; y: number }) => void;
-  createEvent: (coords: { x: number; y: number }, type: EventType, rank: EventRank, name: string, briefDescription: string) => Promise<void>;
+  expandDescriptionWithAI: (
+    scenarioId: string,
+    briefDescription: string,
+    scenarioName?: string
+  ) => Promise<string | undefined>;
+  selectCell: (coords: CellCoords | null) => void;
+  toggleCellSelection: (coords: CellCoords) => boolean;
+  clearCellSelection: () => void;
+  updateCell: (coords: CellCoords, cellData: Partial<GridCell>, scenarioId?: string) => void;
+  updateCells: (updates: CellUpdate[], scenarioId?: string) => void;
+  deleteEvent: (coords: CellCoords) => void;
+  createEvent: (
+    coords: CellCoords,
+    type: EventType,
+    rank: EventRank,
+    name: string,
+    briefDescription: string
+  ) => Promise<boolean>;
+  generateEventsForCells: (coordsList: CellCoords[]) => Promise<BatchGenerationResult>;
   saveState: () => void;
   loadState: (file: File) => Promise<void>;
   setHydrated: (state: boolean) => void;
 }
 
-const getCellKey = (coords: { x: number; y: number }) => `${coords.x},${coords.y}`;
+const BATCH_CHUNK_SIZE = 4;
 
-export const useWorldBuilderStore = create<WorldBuilderState>()(
-  (set, get) => ({
-    scenarios: [],
-    activeScenarioId: null,
-    selectedCell: null,
-    isLoadingAI: false,
-    isHydrated: false,
-    setHydrated: (state) => set({ isHydrated: state }),
+const getCellKey = (coords: CellCoords) => `${coords.x},${coords.y}`;
 
-    addScenario: (name, description) => {
-      const newScenario: Scenario = {
-        id: crypto.randomUUID(),
-        name,
-        description,
-        grid: {},
-      };
-      set(state => ({
-        scenarios: [...state.scenarios, newScenario],
-        activeScenarioId: newScenario.id,
-      }));
-    },
-    
-    setActiveScenario: (id) => {
-      if (get().scenarios.some(s => s.id === id)) {
-        set({ activeScenarioId: id, selectedCell: null });
+export const useWorldBuilderStore = create<WorldBuilderState>()((set, get) => ({
+  scenarios: [],
+  activeScenarioId: null,
+  selectedCell: null,
+  selectedCells: [],
+  selectedCellKeys: {},
+  activeAIRequests: 0,
+  isLoadingAI: false,
+  isHydrated: false,
+
+  setHydrated: (state) => set({ isHydrated: state }),
+
+  addScenario: (name, description) => {
+    const newScenario: Scenario = {
+      id: crypto.randomUUID(),
+      name: name.trim(),
+      description: description.trim(),
+      grid: {},
+    };
+    set((state) => ({
+      scenarios: [...state.scenarios, newScenario],
+      activeScenarioId: newScenario.id,
+      selectedCell: null,
+      selectedCells: [],
+      selectedCellKeys: {},
+    }));
+  },
+
+  setActiveScenario: (id) => {
+    if (get().scenarios.some((s) => s.id === id)) {
+      set({
+        activeScenarioId: id,
+        selectedCell: null,
+        selectedCells: [],
+        selectedCellKeys: {},
+      });
+    }
+  },
+
+  updateScenarioDescription: (id, description) => {
+    set((state) => ({
+      scenarios: state.scenarios.map((s) =>
+        s.id === id ? { ...s, description } : s
+      ),
+    }));
+  },
+
+  expandDescriptionWithAI: async (scenarioId, briefDescription, scenarioName) => {
+    set((state) => ({
+      activeAIRequests: state.activeAIRequests + 1,
+      isLoadingAI: true,
+    }));
+    try {
+      const result = await expandScenarioDescription({
+        briefDescription,
+        scenarioName: scenarioName?.trim() || undefined,
+      });
+      if (scenarioId) {
+        get().updateScenarioDescription(scenarioId, result.detailedNarrative);
       }
-    },
+      return result.detailedNarrative;
+    } catch (error) {
+      console.error('AI description expansion failed:', error);
+      return undefined;
+    } finally {
+      set((state) => {
+        const next = Math.max(0, state.activeAIRequests - 1);
+        return { activeAIRequests: next, isLoadingAI: next > 0 };
+      });
+    }
+  },
 
-    updateScenarioDescription: (id, description) => {
-      set(state => ({
-        scenarios: state.scenarios.map(s =>
-          s.id === id ? { ...s, description } : s
+  selectCell: (coords) => set({ selectedCell: coords }),
+
+  toggleCellSelection: (coords) => {
+    const state = get();
+    const scenario = state.scenarios.find((s) => s.id === state.activeScenarioId);
+    if (!scenario) return false;
+
+    const key = getCellKey(coords);
+    const existingCell = scenario.grid[key];
+    // Only allow selecting empty cells for batch event generation
+    if (existingCell && existingCell.type !== 'empty') {
+      return false;
+    }
+
+    if (state.selectedCellKeys[key]) {
+      const nextKeys = { ...state.selectedCellKeys };
+      delete nextKeys[key];
+      set({
+        selectedCellKeys: nextKeys,
+        selectedCells: state.selectedCells.filter(
+          (c) => c.x !== coords.x || c.y !== coords.y
         ),
-      }));
-    },
-    
-    expandDescriptionWithAI: async (scenarioId, briefDescription) => {
-      set({ isLoadingAI: true });
-      try {
-        const result = await expandScenarioDescription({ briefDescription });
-        if (scenarioId) {
-            get().updateScenarioDescription(scenarioId, result.detailedNarrative);
-        }
-        return result.detailedNarrative;
-      } catch (error) {
-        console.error("AI description expansion failed:", error);
-      } finally {
-        set({ isLoadingAI: false });
-      }
-    },
+      });
+    } else {
+      set({
+        selectedCellKeys: { ...state.selectedCellKeys, [key]: true },
+        selectedCells: [...state.selectedCells, coords],
+      });
+    }
+    return true;
+  },
 
-    selectCell: (coords) => set({ selectedCell: coords }),
+  clearCellSelection: () => set({ selectedCells: [], selectedCellKeys: {} }),
 
-    updateCell: (coords, cellData) => {
-      const activeScenarioId = get().activeScenarioId;
-      if (!activeScenarioId) return;
+  updateCell: (coords, cellData, scenarioId) => {
+    get().updateCells([{ coords, cellData }], scenarioId);
+  },
 
-      set(state => {
-        const scenario = state.scenarios.find(s => s.id === activeScenarioId);
-        if (!scenario) return state;
+  updateCells: (updates, scenarioId) => {
+    const targetScenarioId = scenarioId ?? get().activeScenarioId;
+    if (!targetScenarioId || updates.length === 0) return;
 
+    set((state) => {
+      const scenarioIndex = state.scenarios.findIndex((s) => s.id === targetScenarioId);
+      if (scenarioIndex === -1) return state;
+
+      const scenario = state.scenarios[scenarioIndex];
+      const updatedGrid = { ...scenario.grid };
+
+      for (const { coords, cellData } of updates) {
         const key = getCellKey(coords);
-        const existingCell = scenario.grid[key] || { x: coords.x, y: coords.y, type: 'empty' };
-        
-        const updatedGrid = {
-          ...scenario.grid,
-          [key]: { ...existingCell, ...cellData },
+        const existingCell = updatedGrid[key] || {
+          x: coords.x,
+          y: coords.y,
+          type: 'empty' as const,
         };
-
-        return {
-          scenarios: state.scenarios.map(s =>
-            s.id === activeScenarioId ? { ...s, grid: updatedGrid } : s
-          ),
-        };
-      });
-    },
-
-    deleteEvent: (coords) => {
-        get().updateCell(coords, { type: 'empty', event: undefined });
-    },
-
-    createEvent: async (coords, type, rank, name, briefDescription) => {
-      const activeScenarioId = get().activeScenarioId;
-      const scenario = get().scenarios.find(s => s.id === activeScenarioId);
-      if (!scenario) return;
-
-      set({ isLoadingAI: true });
-      const tempEvent: Event = {
-          id: crypto.randomUUID(),
-          name: name || 'Gerando...',
-          type,
-          rank,
-          briefDescription,
-      };
-      get().updateCell(coords, { type: 'event', event: tempEvent });
-
-      try {
-        let eventName = name;
-        if (!eventName) {
-          const nameResult = await suggestEventName({ scenarioDescription: scenario.description, eventType: type });
-          eventName = nameResult.eventName;
-        }
-
-        const detailsResult = await generateEventDetails({
-          eventType: type,
-          eventName,
-          eventDescription: briefDescription,
-          scenarioDescription: scenario.description,
-          rank,
-        });
-
-        const finalEvent: Event = {
-          ...tempEvent,
-          name: eventName,
-          generatedDetails: detailsResult,
-        };
-        get().updateCell(coords, { type: 'event', event: finalEvent });
-
-      } catch (error) {
-        console.error("AI event creation failed:", error);
-        get().updateCell(coords, { type: 'empty', event: undefined });
-      } finally {
-        set({ isLoadingAI: false });
+        updatedGrid[key] = { ...existingCell, ...cellData };
       }
-    },
 
-    saveState: () => {
-        const { scenarios, activeScenarioId, selectedCell } = get();
-        const stateToSave = { scenarios, activeScenarioId, selectedCell };
-        const blob = new Blob([JSON.stringify(stateToSave, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `relic-takers-world-${new Date().toISOString().slice(0, 10)}.json`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-    },
+      const nextScenarios = [...state.scenarios];
+      nextScenarios[scenarioIndex] = { ...scenario, grid: updatedGrid };
 
-    loadState: (file) => {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-          try {
-            const json = JSON.parse(e.target?.result as string);
-            if (json.scenarios && Array.isArray(json.scenarios)) {
-              set({
-                scenarios: json.scenarios,
-                activeScenarioId: json.activeScenarioId || (json.scenarios.length > 0 ? json.scenarios[0].id : null),
-                selectedCell: json.selectedCell || null,
-              });
-              resolve();
-            } else {
-              reject(new Error("Invalid file format."));
-            }
-          } catch (error) {
-            reject(new Error("Failed to parse file."));
-          }
-        };
-        reader.onerror = () => reject(new Error("Failed to read file."));
-        reader.readAsText(file);
+      return { scenarios: nextScenarios };
+    });
+  },
+
+  deleteEvent: (coords) => {
+    get().updateCell(coords, { type: 'empty', event: undefined });
+  },
+
+  createEvent: async (coords, type, rank, name, briefDescription) => {
+    const scenarioId = get().activeScenarioId;
+    const scenario = get().scenarios.find((s) => s.id === scenarioId);
+    if (!scenario || !scenarioId) return false;
+
+    set((state) => ({
+      activeAIRequests: state.activeAIRequests + 1,
+      isLoadingAI: true,
+    }));
+
+    const trimmedName = name.trim();
+    const tempEvent: Event = {
+      id: crypto.randomUUID(),
+      name: trimmedName || 'Gerando...',
+      type,
+      rank,
+      briefDescription,
+    };
+    get().updateCell(coords, { type: 'event', event: tempEvent }, scenarioId);
+
+    try {
+      // Single AI call generates both the name (if blank) and full details
+      const detailsResult = await generateEventDetails({
+        eventType: type,
+        eventName: trimmedName || undefined,
+        eventDescription: briefDescription,
+        scenarioName: scenario.name,
+        scenarioDescription: scenario.description,
+        rank,
       });
-    },
-  })
-);
+
+      const finalEvent: Event = {
+        ...tempEvent,
+        name: trimmedName || detailsResult.title,
+        generatedDetails: detailsResult,
+      };
+      get().updateCell(coords, { type: 'event', event: finalEvent }, scenarioId);
+      return true;
+    } catch (error) {
+      console.error('AI event creation failed:', error);
+      get().updateCell(coords, { type: 'empty', event: undefined }, scenarioId);
+      return false;
+    } finally {
+      set((state) => {
+        const next = Math.max(0, state.activeAIRequests - 1);
+        return { activeAIRequests: next, isLoadingAI: next > 0 };
+      });
+    }
+  },
+
+  generateEventsForCells: async (coordsList) => {
+    const scenarioId = get().activeScenarioId;
+    const scenario = get().scenarios.find((s) => s.id === scenarioId);
+    if (!scenario || !scenarioId || coordsList.length === 0) {
+      return { succeeded: 0, failed: 0 };
+    }
+
+    // Deduplicate and keep only currently empty cells
+    const seen = new Set<string>();
+    const validCoords: CellCoords[] = [];
+    for (const coords of coordsList) {
+      const key = getCellKey(coords);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const cell = scenario.grid[key];
+      if (!cell || cell.type === 'empty') {
+        validCoords.push(coords);
+      }
+    }
+
+    if (validCoords.length === 0) {
+      get().clearCellSelection();
+      return { succeeded: 0, failed: 0 };
+    }
+
+    const existingEventNames = Object.values(scenario.grid)
+      .filter((c) => c.type === 'event' && c.event?.name && c.event.generatedDetails)
+      .map((c) => c.event!.name);
+
+    // Clear selection and place loading placeholders in a single batch state update
+    set((state) => ({
+      selectedCells: [],
+      selectedCellKeys: {},
+      activeAIRequests: state.activeAIRequests + 1,
+      isLoadingAI: true,
+    }));
+
+    const placeholderMap = new Map<string, string>();
+    const placeholderUpdates: CellUpdate[] = validCoords.map((coords) => {
+      const id = crypto.randomUUID();
+      placeholderMap.set(getCellKey(coords), id);
+      return {
+        coords,
+        cellData: {
+          type: 'event',
+          event: {
+            id,
+            name: 'Gerando...',
+            type: 'Exploration',
+            rank: 'F',
+            briefDescription: '',
+          },
+        },
+      };
+    });
+    get().updateCells(placeholderUpdates, scenarioId);
+
+    // Split into chunks of up to 4 cells and execute in parallel for maximum speed
+    const chunks: CellCoords[][] = [];
+    for (let i = 0; i < validCoords.length; i += BATCH_CHUNK_SIZE) {
+      chunks.push(validCoords.slice(i, i + BATCH_CHUNK_SIZE));
+    }
+
+    let succeeded = 0;
+    let failed = 0;
+
+    try {
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          try {
+            const response = await generateBatchEvents({
+              scenarioName: scenario.name,
+              scenarioDescription: scenario.description,
+              cells: chunk,
+              existingEventNames,
+            });
+
+            const completedUpdates: CellUpdate[] = response.events.map((item) => {
+              const key = getCellKey({ x: item.x, y: item.y });
+              const eventId = placeholderMap.get(key) || crypto.randomUUID();
+              return {
+                coords: { x: item.x, y: item.y },
+                cellData: {
+                  type: 'event',
+                  event: {
+                    id: eventId,
+                    name: item.name,
+                    type: item.type,
+                    rank: item.rank,
+                    briefDescription: item.briefDescription,
+                    generatedDetails: {
+                      title: item.name,
+                      description: item.description,
+                      details: item.details,
+                      imageUrl: item.imageUrl,
+                    },
+                  },
+                },
+              };
+            });
+
+            get().updateCells(completedUpdates, scenarioId);
+            succeeded += completedUpdates.length;
+          } catch (chunkError) {
+            console.error('Batch event generation chunk failed:', chunkError);
+            const revertUpdates: CellUpdate[] = chunk.map((coords) => ({
+              coords,
+              cellData: { type: 'empty', event: undefined },
+            }));
+            get().updateCells(revertUpdates, scenarioId);
+            failed += chunk.length;
+          }
+        })
+      );
+    } finally {
+      set((state) => {
+        const next = Math.max(0, state.activeAIRequests - 1);
+        return { activeAIRequests: next, isLoadingAI: next > 0 };
+      });
+    }
+
+    return { succeeded, failed };
+  },
+
+  saveState: () => {
+    const { scenarios, activeScenarioId, selectedCell } = get();
+    const stateToSave = { scenarios, activeScenarioId, selectedCell };
+    const blob = new Blob([JSON.stringify(stateToSave, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `relic-takers-world-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
+
+  loadState: (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const json = JSON.parse(e.target?.result as string);
+          if (json.scenarios && Array.isArray(json.scenarios)) {
+            set({
+              scenarios: json.scenarios,
+              activeScenarioId:
+                json.activeScenarioId ||
+                (json.scenarios.length > 0 ? json.scenarios[0].id : null),
+              selectedCell: json.selectedCell || null,
+              selectedCells: [],
+              selectedCellKeys: {},
+            });
+            resolve();
+          } else {
+            reject(new Error('Invalid file format.'));
+          }
+        } catch {
+          reject(new Error('Failed to parse file.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Failed to read file.'));
+      reader.readAsText(file);
+    });
+  },
+}));
 
 export function useHydratedStore<T, F>(
   store: (callback: (state: T) => unknown) => unknown,
   callback: (state: T) => F
 ): F | undefined {
   const result = store(callback) as F;
-  const [data, setData] = React.useState<F>();
   const isHydrated = useWorldBuilderStore((s) => s.isHydrated);
-
-  React.useEffect(() => {
-    if (isHydrated) {
-      setData(result);
-    }
-  }, [isHydrated, result]);
-
-  return data;
+  return isHydrated ? result : undefined;
 }
+
