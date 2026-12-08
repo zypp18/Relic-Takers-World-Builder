@@ -11,7 +11,7 @@ export default function Home() {
   const activeScenarioId = useWorldBuilderStore(state => state.activeScenarioId);
 
   useEffect(() => {
-    useWorldBuilderStore.setState({ isHydrated: true });
+    void useWorldBuilderStore.persist.rehydrate();
   }, []);
 
   return (

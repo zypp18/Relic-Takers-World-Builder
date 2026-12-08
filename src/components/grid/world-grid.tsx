@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils';
 import { useWorldBuilderStore, type CellCoords } from '@/hooks/use-world-builder-store';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
-import { Sparkles, X, MousePointerClick } from 'lucide-react';
+import { Sparkles, X, MousePointerClick, ZoomIn, ZoomOut } from 'lucide-react';
 
 const CreateEventDialog = dynamic(() => import('@/components/dialogs/create-event-dialog'), {
   ssr: false,
@@ -24,6 +24,10 @@ const GRID_GAP = 8;
 const TOTAL_CELL_SIZE = CELL_SIZE + GRID_GAP;
 const RENDER_BUFFER = 2;
 const DRAG_THRESHOLD_PX = 5;
+const MIN_ZOOM = 0.4;
+const MAX_ZOOM = 2.0;
+const DEFAULT_ZOOM = 1;
+const ZOOM_BUTTON_FACTOR = 1.2;
 
 interface VisibleRange {
   startCol: number;
@@ -32,17 +36,28 @@ interface VisibleRange {
   endRow: number;
 }
 
+function clampZoom(value: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+}
+
 function computeVisibleRange(
   offsetX: number,
   offsetY: number,
   width: number,
-  height: number
+  height: number,
+  zoom: number
 ): VisibleRange {
+  const buffer = zoom < 0.7 ? 1 : RENDER_BUFFER;
+  const worldLeft = -offsetX / zoom;
+  const worldRight = (-offsetX + width) / zoom;
+  const worldTop = -offsetY / zoom;
+  const worldBottom = (-offsetY + height) / zoom;
+
   return {
-    startCol: Math.floor(-offsetX / TOTAL_CELL_SIZE) - RENDER_BUFFER,
-    endCol: Math.floor((-offsetX + width) / TOTAL_CELL_SIZE) + RENDER_BUFFER,
-    startRow: Math.floor(-offsetY / TOTAL_CELL_SIZE) - RENDER_BUFFER,
-    endRow: Math.floor((-offsetY + height) / TOTAL_CELL_SIZE) + RENDER_BUFFER,
+    startCol: Math.floor(worldLeft / TOTAL_CELL_SIZE) - buffer,
+    endCol: Math.floor(worldRight / TOTAL_CELL_SIZE) + buffer,
+    startRow: Math.floor(worldTop / TOTAL_CELL_SIZE) - buffer,
+    endRow: Math.floor(worldBottom / TOTAL_CELL_SIZE) + buffer,
   };
 }
 
@@ -51,12 +66,14 @@ export default function WorldGrid() {
   const gridLayerRef = useRef<HTMLDivElement>(null);
   const viewSizeRef = useRef({ width: 0, height: 0 });
   const offsetRef = useRef({ x: 0, y: 0 });
+  const zoomRef = useRef(DEFAULT_ZOOM);
   const dragStartRef = useRef({ clientX: 0, clientY: 0, originX: 0, originY: 0 });
   const isPointerDownRef = useRef(false);
   const didDragRef = useRef(false);
   const rafIdRef = useRef<number | null>(null);
 
   const [visibleRange, setVisibleRange] = useState<VisibleRange | null>(null);
+  const [zoomPercent, setZoomPercent] = useState(100);
   const [isDragging, setIsDragging] = useState(false);
   const [dialogCell, setDialogCell] = useState<CellCoords | null>(null);
 
@@ -82,6 +99,12 @@ export default function WorldGrid() {
 
   const { toast } = useToast();
 
+  const applyTransform = useCallback(() => {
+    if (gridLayerRef.current) {
+      gridLayerRef.current.style.transform = `translate3d(${offsetRef.current.x}px, ${offsetRef.current.y}px, 0) scale(${zoomRef.current})`;
+    }
+  }, []);
+
   const syncVisibleRange = useCallback(() => {
     const { width, height } = viewSizeRef.current;
     if (width <= 0 || height <= 0) return;
@@ -90,7 +113,8 @@ export default function WorldGrid() {
       offsetRef.current.x,
       offsetRef.current.y,
       width,
-      height
+      height,
+      zoomRef.current
     );
 
     setVisibleRange((prev) => {
@@ -107,6 +131,46 @@ export default function WorldGrid() {
     });
   }, []);
 
+  const scheduleRenderUpdate = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      applyTransform();
+      syncVisibleRange();
+      const nextPercent = Math.round(zoomRef.current * 100);
+      setZoomPercent((prev) => (prev === nextPercent ? prev : nextPercent));
+    });
+  }, [applyTransform, syncVisibleRange]);
+
+  const zoomAtPoint = useCallback(
+    (targetZoom: number, pointX: number, pointY: number) => {
+      const prevZoom = zoomRef.current;
+      const nextZoom = clampZoom(targetZoom);
+      if (Math.abs(nextZoom - prevZoom) < 0.0001) return;
+
+      // Keep the world coordinate under (pointX, pointY) fixed on screen
+      const worldX = (pointX - offsetRef.current.x) / prevZoom;
+      const worldY = (pointY - offsetRef.current.y) / prevZoom;
+
+      zoomRef.current = nextZoom;
+      offsetRef.current = {
+        x: pointX - worldX * nextZoom,
+        y: pointY - worldY * nextZoom,
+      };
+
+      scheduleRenderUpdate();
+    },
+    [scheduleRenderUpdate]
+  );
+
+  const handleZoomByButton = useCallback(
+    (targetZoom: number) => {
+      const { width, height } = viewSizeRef.current;
+      zoomAtPoint(targetZoom, width / 2, height / 2);
+    },
+    [zoomAtPoint]
+  );
+
   useEffect(() => {
     const container = gridContainerRef.current;
     if (!container) return;
@@ -117,17 +181,37 @@ export default function WorldGrid() {
       syncVisibleRange();
     };
 
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = container.getBoundingClientRect();
+      const pointX = e.clientX - rect.left;
+      const pointY = e.clientY - rect.top;
+
+      const normalizedDelta =
+        e.deltaMode === 1
+          ? e.deltaY * 16
+          : e.deltaMode === 2
+            ? e.deltaY * 400
+            : e.deltaY;
+
+      const clampedDelta = Math.max(-240, Math.min(240, normalizedDelta));
+      const zoomFactor = Math.exp(-clampedDelta * 0.0015);
+      zoomAtPoint(zoomRef.current * zoomFactor, pointX, pointY);
+    };
+
     updateSize();
     const resizeObserver = new ResizeObserver(updateSize);
     resizeObserver.observe(container);
+    container.addEventListener('wheel', handleWheel, { passive: false });
 
     return () => {
       resizeObserver.disconnect();
+      container.removeEventListener('wheel', handleWheel);
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
       }
     };
-  }, [syncVisibleRange]);
+  }, [syncVisibleRange, zoomAtPoint]);
 
   // Allow pressing Escape to clear multi-cell selection
   useEffect(() => {
@@ -164,19 +248,11 @@ export default function WorldGrid() {
 
       if (didDragRef.current) {
         moveEvent.preventDefault();
-        const nextX = dragStartRef.current.originX + dx;
-        const nextY = dragStartRef.current.originY + dy;
-        offsetRef.current = { x: nextX, y: nextY };
-
-        if (rafIdRef.current === null) {
-          rafIdRef.current = requestAnimationFrame(() => {
-            rafIdRef.current = null;
-            if (gridLayerRef.current) {
-              gridLayerRef.current.style.transform = `translate3d(${offsetRef.current.x}px, ${offsetRef.current.y}px, 0)`;
-            }
-            syncVisibleRange();
-          });
-        }
+        offsetRef.current = {
+          x: dragStartRef.current.originX + dx,
+          y: dragStartRef.current.originY + dy,
+        };
+        scheduleRenderUpdate();
       }
     };
 
@@ -185,7 +261,6 @@ export default function WorldGrid() {
       setIsDragging(false);
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
-      // Reset didDrag after the click event loop tick so click handlers see it
       setTimeout(() => {
         didDragRef.current = false;
       }, 0);
@@ -295,7 +370,8 @@ export default function WorldGrid() {
         ref={gridLayerRef}
         className="absolute will-change-transform"
         style={{
-          transform: `translate3d(${offsetRef.current.x}px, ${offsetRef.current.y}px, 0)`,
+          transformOrigin: '0 0',
+          transform: `translate3d(${offsetRef.current.x}px, ${offsetRef.current.y}px, 0) scale(${zoomRef.current})`,
         }}
       >
         {cells}
@@ -306,7 +382,45 @@ export default function WorldGrid() {
         className="pointer-events-none absolute left-4 top-4 z-20 flex items-center gap-2 rounded-full border bg-card/90 px-3 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur-sm"
       >
         <MousePointerClick className="h-3.5 w-3.5 text-accent" />
-        <span>Segure Ctrl + clique em células vazias para gerar vários eventos de uma vez</span>
+        <span>Ctrl + clique: seleção múltipla • Scroll: zoom</span>
+      </div>
+
+      {/* Compact zoom controls in the bottom-right corner */}
+      <div
+        className="absolute bottom-6 right-6 z-20 flex items-center gap-1 rounded-lg border bg-card/95 p-1 shadow-md backdrop-blur-md"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8"
+          onClick={() => handleZoomByButton(zoomRef.current / ZOOM_BUTTON_FACTOR)}
+          disabled={zoomPercent <= Math.round(MIN_ZOOM * 100)}
+          title="Diminuir zoom"
+        >
+          <ZoomOut className="h-4 w-4" />
+          <span className="sr-only">Diminuir zoom</span>
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-8 min-w-[52px] px-2 text-xs font-medium tabular-nums"
+          onClick={() => handleZoomByButton(DEFAULT_ZOOM)}
+          title="Resetar zoom para 100%"
+        >
+          {zoomPercent}%
+        </Button>
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8"
+          onClick={() => handleZoomByButton(zoomRef.current * ZOOM_BUTTON_FACTOR)}
+          disabled={zoomPercent >= Math.round(MAX_ZOOM * 100)}
+          title="Aumentar zoom"
+        >
+          <ZoomIn className="h-4 w-4" />
+          <span className="sr-only">Aumentar zoom</span>
+        </Button>
       </div>
 
       {/* Floating action bar when cells are multi-selected */}
